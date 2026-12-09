@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#12141c">
+<title>My Mix</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#12141c;color:#f2f3f7;font:15px/1.45 system-ui,sans-serif}
+main{max-width:440px;margin:0 auto;padding:24px 16px 48px;display:flex;flex-direction:column;gap:16px}
+section{display:flex;flex-direction:column;gap:12px}
+h1{margin:0;font-size:30px} h2{margin:0;font-size:14px;color:#b4b9c9}
+[hidden]{display:none!important}
+.card{background:#1c1f2b;border-radius:14px;padding:14px}
+.row{display:flex;justify-content:space-between;gap:8px;font-size:13px;color:#b4b9c9}
+button,input,select{font:inherit;min-height:48px;border-radius:10px;border:1px solid #454b61;background:transparent;color:#f2f3f7;padding:0 12px}
+select{background:#1c1f2b}
+button{cursor:pointer;font-weight:600}
+input[type=range]{border:0;padding:0;width:100%;accent-color:#ffb454}
+.primary{background:#ffb454;border-color:#ffb454;color:#12141c;font-size:18px;border-radius:28px}
+.primary:disabled{opacity:.5}
+#sources{max-height:260px;overflow:auto;display:flex;flex-direction:column;gap:8px}
+#sources button{flex:none;text-align:left}
+#sources button[aria-pressed=true]{background:#2a2f42;border-color:#9db8ff}
+.hours{display:grid;grid-template-columns:72px minmax(0,1fr) 72px;gap:8px}
+.hours input{text-align:center;font-size:18px}
+#status{color:#ffb454;min-height:1.4em;margin:0}
+ol{margin:0;padding-left:22px} li{margin-bottom:8px} small{color:#b4b9c9;display:block}
+code{overflow-wrap:anywhere;color:#9db8ff}
+</style>
+</head>
+<body>
+<main>
+<h1>My Mix</h1>
+<p id="status" role="status"></p>
+
+<section id="setup" hidden>
+  <p>One-time setup. In your Spotify developer app, add this exact Redirect URI:<br><code id="redirect"></code></p>
+  <label for="clientId">Spotify Client ID</label>
+  <input id="clientId" autocomplete="off" spellcheck="false">
+  <label for="lastfm">Last.fm API key (optional, needed for genre distance)</label>
+  <input id="lastfm" autocomplete="off" spellcheck="false">
+  <button id="login" class="primary">Connect Spotify</button>
+</section>
+
+<section id="app" hidden>
+  <h2>Start from</h2>
+  <div id="sources"></div>
+
+  <div class="card">
+    <label for="diversity"><b>Diversity</b></label>
+    <input id="diversity" type="range" min="0" max="100" value="50">
+    <div class="row"><span>Favorites</span><span>Deep cuts</span></div>
+  </div>
+
+  <div class="card">
+    <label for="distance"><b>Genre distance</b></label>
+    <input id="distance" type="range" min="0" max="100" value="0">
+    <div class="row"><span>Only my picks</span><span>Wander</span></div>
+  </div>
+
+  <label for="hours"><h2>No repeats for (hours)</h2></label>
+  <div class="hours">
+    <button id="less" aria-label="4 hours less">− 4</button>
+    <input id="hours" type="number" inputmode="numeric" min="0" value="8">
+    <button id="more" aria-label="4 hours more">+ 4</button>
+  </div>
+
+  <label for="device"><h2>Play on</h2></label>
+  <select id="device"></select>
+  <button id="refresh">Refresh devices</button>
+
+  <button id="start" class="primary">Start mix</button>
+  <ol id="queue"></ol>
+  <button id="logout">Disconnect</button>
+</section>
+</main>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = 'user-read-playback-state user-modify-playback-state user-read-recently-played user-top-read user-library-read playlist-read-private playlist-read-collaborative';
+const MIX_SIZE = 100;
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('mix.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('mix.' + k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem('mix.' + k); } catch {} }
+};
+const say = t => { $('status').textContent = t; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- login (PKCE, no server or secret) ---------- */
+const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+async function login() {
+  const clientId = $('clientId').value.trim();
+  if (!clientId) return say('Paste your Client ID first.');
+  store.set('clientId', clientId);
+  store.set('lastfm', $('lastfm').value.trim());
+  const verifier = b64(crypto.getRandomValues(new Uint8Array(64)));
+  const state = b64(crypto.getRandomValues(new Uint8Array(16)));
+  store.set('verifier', verifier);
+  store.set('state', state);
+  const challenge = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: clientId, response_type: 'code', redirect_uri: REDIRECT, scope: SCOPES,
+    code_challenge_method: 'S256', code_challenge: challenge, state
+  });
+}
+
+async function token(params) {
+  const res = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST',
+    body: new URLSearchParams({ client_id: store.get('clientId'), ...params })
+  });
+  if (!res.ok) { store.del('auth'); throw new Error('Login expired or failed. Reload and connect again.'); }
+  const t = await res.json();
+  const old = store.get('auth', {});
+  store.set('auth', { access: t.access_token, refresh: t.refresh_token || old.refresh, expires: Date.now() + (t.expires_in - 60) * 1000 });
+}
+
+async function api(path, options = {}, tries = 0) {
+  let auth = store.get('auth');
+  if (!auth) throw new Error('Not connected. Reload the page.');
+  if (Date.now() > auth.expires) {
+    await token({ grant_type: 'refresh_token', refresh_token: auth.refresh });
+    auth = store.get('auth');
+  }
+  const res = await fetch('https://api.spotify.com/v1' + path, {
+    ...options,
+    headers: { Authorization: 'Bearer ' + auth.access, 'Content-Type': 'application/json' }
+  });
+  if (res.status === 429 && tries < 3) {
+    const wait = Number(res.headers.get('Retry-After')) || 2;
+    if (wait <= 30) { await sleep(wait * 1000); return api(path, options, tries + 1); }
+    throw new Error('Spotify says to slow down. Try again later.');
+  }
+  if (!res.ok) {
+    let msg = '';
+    try { msg = (await res.json()).error.message; } catch {}
+    throw new Error('Spotify error ' + res.status + (msg ? ': ' + msg : ''));
+  }
+  const text = await res.text();
+  try { return text ? JSON.parse(text) : null; } catch { return null; }
+}
+
+async function pages(path, max) {
+  const out = [];
+  for (let offset = 0; offset < max; offset += 50) {
+    const page = await api(path + (path.includes('?') ? '&' : '?') + 'limit=50&offset=' + offset);
+    out.push(...page.items);
+    if (!page.next) break;
+  }
+  return out;
+}
+
+/* ---------- tracks and history ---------- */
+const slim = t => (t && t.uri && t.uri.startsWith('spotify:track:') && t.is_playable !== false)
+  ? { uri: t.uri, name: t.name, artist: (t.artists[0] || {}).name || '' } : null;
+// Same song on a different album counts as the same song.
+const key = t => (t.name + '|' + t.artist).toLowerCase();
+
+function remember(log, track, when) {
+  const k = key(track);
+  log[k] = Math.max(log[k] || 0, when);
+}
+
+async function updateHistory() {
+  const log = store.get('log', {});
+  const recent = await api('/me/player/recently-played?limit=50');
+  for (const r of recent.items) {
+    const t = slim(r.track);
+    if (t) remember(log, t, Date.parse(r.played_at));
+  }
+  // If our last mix is still playing, everything up to this song was played.
+  const now = await api('/me/player/currently-playing');
+  const last = store.get('lastMix', []);
+  if (now && now.item) {
+    const at = last.findIndex(t => t.uri === now.item.uri);
+    for (let i = 0; i <= at; i++) remember(log, last[i], Date.now());
+  }
+  const cutoff = Date.now() - 60 * 864e5;
+  for (const k in log) if (log[k] < cutoff) delete log[k];
+  store.set('log', log);
+  return log;
+}
+
+/* ---------- choosing songs ---------- */
+async function loadSources(ids) {
+  const found = new Map();
+  for (const id of ids) {
+    const rows = id === 'liked'
+      ? await pages('/me/tracks', 2000)
+      : await pages('/playlists/' + id + '/items', 2000);
+    for (const row of rows) {
+      const t = slim(row.item || row.track);
+      if (t) found.set(key(t), t);
+    }
+  }
+  return [...found.values()];
+}
+
+async function favorites() {
+  const scores = new Map();
+  for (const range of ['short_term', 'medium_term', 'long_term']) {
+    const top = await api('/me/top/tracks?limit=50&time_range=' + range);
+    top.items.forEach((raw, i) => {
+      const t = slim(raw);
+      if (t) scores.set(key(t), (scores.get(key(t)) || 0) + (50 - i) / 50);
+    });
+  }
+  return scores;
+}
+
+function shuffled(list) {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// Songs by similar artists that are not in the chosen playlists.
+async function neighbors(pool, distance, want) {
+  const lfm = store.get('lastfm', '');
+  const have = new Set(pool.map(t => t.artist.toLowerCase()));
+  const songs = new Set(pool.map(key));
+  const out = [];
+  const seeds = shuffled([...new Set(pool.map(t => t.artist))]).slice(0, 12);
+  for (const seed of seeds) {
+    if (out.length >= want) break;
+    const res = await fetch('https://ws.audioscrobbler.com/2.0/?' + new URLSearchParams({
+      method: 'artist.getsimilar', artist: seed, api_key: lfm, format: 'json', limit: 50, autocorrect: 1
+    }));
+    const data = await res.json();
+    if (data.error === 10 || data.error === 26) throw new Error('Last.fm rejected your API key.');
+    const similar = ((data.similarartists || {}).artist || []).filter(a => !have.has(a.name.toLowerCase()));
+    // Low distance takes the closest matches; high distance reaches further down the list.
+    const start = Math.floor(distance / 100 * Math.max(0, similar.length - 8));
+    for (const artist of shuffled(similar.slice(start, start + 8)).slice(0, 2)) {
+      const q = 'artist:"' + artist.name.replace(/"/g, '') + '"';
+      const found = await api('/search?' + new URLSearchParams({ q, type: 'track', limit: 10 }));
+      const matches = found.tracks.items.map(slim).filter(t => t && t.artist.toLowerCase() === artist.name.toLowerCase() && !songs.has(key(t)));
+      for (const t of shuffled(matches).slice(0, 3)) {
+        songs.add(key(t));
+        out.push({ ...t, wander: true });
+      }
+      have.add(artist.name.toLowerCase());
+    }
+  }
+  return out;
+}
+
+// diversity 0 = lean on favorites, one artist can return soon
+// diversity 100 = lean on rarely played songs, artists spread far apart
+function buildMix(pool, extra, { diversity, distance, hours, log, favs, size }) {
+  const d = diversity / 100;
+  const cutoff = Date.now() - hours * 36e5;
+  const fresh = t => hours <= 0 || !(log[key(t)] >= cutoff);
+  const weight = t => {
+    const fav = favs.get(key(t)) || 0;
+    const heard = log[key(t)] ? 1 : 0;
+    return (1 + (1 - d) * 6 * fav) / (1 + d * (4 * fav + 2 * heard));
+  };
+  // Weighted random order: higher weight tends to come first.
+  const order = list => list.filter(fresh)
+    .map(t => ({ t, r: Math.pow(Math.random(), 1 / weight(t)) }))
+    .sort((a, b) => b.r - a.r).map(x => x.t);
+  const mine = order(pool);
+  const other = order(extra);
+  const share = distance / 100 * 0.5; // at most half the mix is outside your picks
+  const gap = 1 + Math.round(d * 5);
+  const mix = [];
+  let owed = 0;
+  while (mix.length < size && (mine.length || other.length)) {
+    owed += share;
+    const list = (other.length && (owed >= 1 || !mine.length)) ? other : mine;
+    if (list === other) owed -= 1;
+    const recent = new Set(mix.slice(-gap).map(t => t.artist));
+    let i = list.findIndex(t => !recent.has(t.artist));
+    if (i < 0) i = 0; // only a few artists left, so allow one close together
+    mix.push(list.splice(i, 1)[0]);
+  }
+  return mix;
+}
+
+/* ---------- screen ---------- */
+async function loadDevices() {
+  const { devices } = await api('/me/player/devices');
+  const pick = $('device');
+  pick.replaceChildren(...devices.filter(d => d.id).map(d => new Option(d.name, d.id, d.is_active, d.is_active)));
+  if (!pick.options.length) {
+    pick.add(new Option('No device found', ''));
+    say('Open Spotify, play a song for a second, then tap Refresh devices.');
+  }
+}
+
+function addSource(id, name, picked) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.dataset.id = id;
+  b.textContent = name;
+  b.setAttribute('aria-pressed', picked.includes(id));
+  b.onclick = () => b.setAttribute('aria-pressed', b.getAttribute('aria-pressed') !== 'true');
+  $('sources').append(b);
+}
+
+async function start() {
+  const ids = [...document.querySelectorAll('#sources [aria-pressed=true]')].map(b => b.dataset.id);
+  if (!ids.length) return say('Pick at least one playlist.');
+  const settings = {
+    ids,
+    diversity: Number($('diversity').value),
+    distance: Number($('distance').value),
+    hours: Math.max(0, Number($('hours').value) || 0)
+  };
+  store.set('settings', settings);
+  $('start').disabled = true;
+  $('queue').replaceChildren();
+  try {
+    await loadDevices();
+    const device = $('device').value;
+    if (!device) return;
+    say('Reading your history…');
+    const log = await updateHistory();
+    const favs = await favorites();
+    say('Reading your playlists…');
+    const pool = await loadSources(ids);
+    let extra = [], note = '';
+    if (settings.distance > 0) {
+      if (!store.get('lastfm', '')) note = ' Genre distance was skipped: no Last.fm key.';
+      else {
+        say('Looking for similar artists…');
+        extra = await neighbors(pool, settings.distance, Math.ceil(MIX_SIZE * settings.distance / 200));
+      }
+    }
+    const mix = buildMix(pool, extra, { ...settings, log, favs, size: MIX_SIZE });
+    if (!mix.length) return say('Every song was played too recently. Lower the hours or add a playlist.');
+    const q = '?device_id=' + encodeURIComponent(device);
+    await api('/me/player/play' + q, { method: 'PUT', body: JSON.stringify({ uris: mix.map(t => t.uri) }) });
+    let warn = '';
+    try {
+      await api('/me/player/shuffle' + q + '&state=false', { method: 'PUT' });
+    } catch { warn = ' Turn shuffle off in Spotify so the order holds.'; }
+    store.set('lastMix', mix);
+    for (const t of mix) {
+      const li = document.createElement('li');
+      li.textContent = t.name;
+      const s = document.createElement('small');
+      s.textContent = t.artist + (t.wander ? ' · similar artist' : '');
+      li.append(s);
+      $('queue').append(li);
+    }
+    say('Playing ' + mix.length + ' songs.' + note + warn);
+  } catch (e) {
+    say(e.message);
+  } finally {
+    $('start').disabled = false;
+  }
+}
+
+async function init() {
+  $('redirect').textContent = REDIRECT;
+  $('clientId').value = store.get('clientId', '');
+  $('lastfm').value = store.get('lastfm', '');
+  $('login').onclick = login;
+  $('start').onclick = start;
+  $('refresh').onclick = () => { say(''); loadDevices().catch(e => say(e.message)); };
+  $('less').onclick = () => { $('hours').value = Math.max(0, Number($('hours').value) - 4); };
+  $('more').onclick = () => { $('hours').value = Number($('hours').value) + 4; };
+  $('logout').onclick = () => { store.del('auth'); location.reload(); };
+
+  const params = new URLSearchParams(location.search);
+  if (params.has('code') || params.has('error')) {
+    history.replaceState(null, '', REDIRECT);
+    if (params.get('error')) say('Spotify login was cancelled.');
+    else if (params.get('state') !== store.get('state')) say('Login did not match. Try again in the same browser.');
+    else await token({ grant_type: 'authorization_code', code: params.get('code'), redirect_uri: REDIRECT, code_verifier: store.get('verifier') });
+  }
+  if (!store.get('auth')) { $('setup').hidden = false; return; }
+
+  $('app').hidden = false;
+  const saved = store.get('settings', { ids: ['liked'], diversity: 50, distance: 0, hours: 8 });
+  $('diversity').value = saved.diversity;
+  $('distance').value = saved.distance;
+  $('hours').value = saved.hours;
+  const me = await api('/me');
+  addSource('liked', 'Liked Songs', saved.ids);
+  // Spotify only lets this app read playlists you own or collaborate on.
+  for (const p of await pages('/me/playlists', 500)) {
+    if (p && (p.owner.id === me.id || p.collaborative)) addSource(p.id, p.name, saved.ids);
+  }
+  await loadDevices();
+}
+
+init().catch(e => { say(e.message); if (!store.get('auth')) { $('setup').hidden = false; $('app').hidden = true; } });
+</script>
+</body>
+</html>

@@ -377,7 +377,7 @@ async function init() {
   const params = new URLSearchParams(location.search);
   if (params.has('code') || params.has('error')) {
     history.replaceState(null, '', REDIRECT);
-    if (params.get('error')) say('Spotify login was cancelled.');
+    if (params.get('error')) say('Spotify sent back this error: ' + params.get('error') + (params.get('error_description') ? ' (' + params.get('error_description') + ')' : '') + '. Connect again, and send me this message if it repeats.');
     else if (params.get('state') !== store.get('state')) say('Login did not match. Try again in the same browser.');
     else await token({ grant_type: 'authorization_code', code: params.get('code'), redirect_uri: REDIRECT, code_verifier: store.get('verifier') });
   }
